@@ -17,6 +17,7 @@ pub const ErrorReply = struct {
 
     code: i32,
     message: []const u8,
+    data: ?std.json.Value = null,
 };
 
 pub const Connection = struct {
@@ -27,6 +28,9 @@ pub const Connection = struct {
     request_handler: ?mod.RequestHandler = null,
     notification_handler: ?mod.NotificationHandler = null,
     trace: ?*mod.TraceBuffer = null,
+    /// Structured error set by a request handler before returning an error;
+    /// borrowed from that request's arena and consumed by `dispatchRequest`.
+    pending_error: ?ErrorReply = null,
     next_id: i64 = 1,
 
     /// What one turn of `pumpPending` did.
@@ -70,6 +74,13 @@ pub const Connection = struct {
         log.debug("{s}:{d} :: {s}", .{ @src().file, @src().line, @src().fn_name });
 
         self.trace = buffer;
+    }
+
+    /// Sets the JSON-RPC error reply to write when the active request handler
+    /// returns an error. Slices and `data` must live at least until the handler
+    /// returns (the handler's per-request arena).
+    pub fn setErrorReply(self: *Self, reply: ErrorReply) void {
+        self.pending_error = reply;
     }
 
     /// Send a notification (no response expected).
@@ -283,16 +294,20 @@ pub const Connection = struct {
         log.debug("{s}:{d} :: {s}", .{ @src().file, @src().line, @src().fn_name });
 
         const handler = self.request_handler orelse {
-            try self.writeError(id_v, schema.@"error".method_not_found, "method not found");
+            try self.writeError(id_v, schema.@"error".method_not_found, "method not found", null);
             return;
         };
+
+        const saved_error = self.pending_error;
+        self.pending_error = null;
+        defer self.pending_error = saved_error;
 
         var arena = std.heap.ArenaAllocator.init(self.allocator);
         defer arena.deinit();
 
         const result = handler.handle(arena.allocator(), method, params) catch |err| {
-            const reply = errorReply(err);
-            try self.writeError(id_v, reply.code, reply.message);
+            const reply = self.pending_error orelse errorReply(err);
+            try self.writeError(id_v, reply.code, reply.message, reply.data);
             return;
         };
         try self.writeResult(id_v, result);
@@ -323,7 +338,7 @@ pub const Connection = struct {
         try self.writeTraced(buf.written());
     }
 
-    fn writeError(self: *Self, id_v: std.json.Value, code: i32, message: []const u8) mod.AcpError!void {
+    fn writeError(self: *Self, id_v: std.json.Value, code: i32, message: []const u8, data: ?std.json.Value) mod.AcpError!void {
         log.debug("{s}:{d} :: {s}", .{ @src().file, @src().line, @src().fn_name });
 
         var buf: std.Io.Writer.Allocating = .init(self.allocator);
@@ -333,6 +348,10 @@ pub const Connection = struct {
         std.json.Stringify.value(id_v, .{}, w) catch return error.OutOfMemory;
         w.print(",\"error\":{{\"code\":{d},\"message\":", .{code}) catch return error.OutOfMemory;
         std.json.Stringify.value(message, .{}, w) catch return error.OutOfMemory;
+        if (data) |payload| {
+            w.writeAll(",\"data\":") catch return error.OutOfMemory;
+            std.json.Stringify.value(payload, .{}, w) catch return error.OutOfMemory;
+        }
         w.writeAll("}}") catch return error.OutOfMemory;
         try self.writeTraced(buf.written());
     }
@@ -360,4 +379,82 @@ test "a handler's failure is answered with its own code and a message that says 
     try std.testing.expectEqual(@as(i32, -32603), Connection.errorReply(error.OutOfMemory).code);
     try std.testing.expectEqual(@as(i32, -32000), Connection.errorReply(error.AuthRequired).code);
     try std.testing.expectEqualStrings("Sign in to continue.", Connection.errorReply(error.AuthRequired).message);
+}
+
+test "a handler can supply a custom error message and structured data" {
+    const allocator = std.testing.allocator;
+
+    const MockTransport = struct {
+        allocator: std.mem.Allocator,
+        inbound: ?[]const u8,
+        outbound: ?[]u8 = null,
+
+        fn writeFrame(ctx: *anyopaque, frame: mod.Frame) mod.AcpError!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (self.outbound) |old| self.allocator.free(old);
+            self.outbound = self.allocator.dupe(u8, frame.bytes) catch return error.OutOfMemory;
+        }
+
+        fn readFrame(ctx: *anyopaque, alloc: std.mem.Allocator) mod.AcpError![]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const next = self.inbound orelse return error.TransportClosed;
+            self.inbound = null;
+            return alloc.dupe(u8, next) catch return error.OutOfMemory;
+        }
+
+        fn close(_: *anyopaque) void {}
+
+        fn transport(self: *@This()) mod.Transport {
+            const vtable = mod.Transport.VTable{
+                .write_frame = writeFrame,
+                .read_frame = readFrame,
+                .close = close,
+            };
+            return .{ .ptr = self, .vtable = &vtable };
+        }
+    };
+
+    var mock = MockTransport{
+        .allocator = allocator,
+        .inbound = "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"session/prompt\",\"params\":{}}",
+    };
+    defer if (mock.outbound) |bytes| allocator.free(bytes);
+
+    var server_conn = Connection.init(allocator, mock.transport());
+
+    const FailingHandler = struct {
+        conn: *Connection,
+
+        fn handle(ctx: *anyopaque, arena: std.mem.Allocator, _: []const u8, _: std.json.Value) mod.AcpError!std.json.Value {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const data = std.json.parseFromSliceLeaky(
+                std.json.Value,
+                arena,
+                "{\"_meta\":{\"inferise\":{\"failure\":{\"reason\":\"overloaded\",\"status\":529}}}}",
+                .{},
+            ) catch return error.OutOfMemory;
+            self.conn.setErrorReply(.{
+                .code = schema.@"error".internal_error,
+                .message = "API Error: 529 Overloaded",
+                .data = data,
+            });
+            return error.PeerError;
+        }
+    };
+
+    var failing = FailingHandler{ .conn = &server_conn };
+    const vtable = mod.RequestHandler.VTable{ .handle = FailingHandler.handle };
+    server_conn.setRequestHandler(.{ .ptr = &failing, .vtable = &vtable });
+
+    try server_conn.pumpOne();
+
+    const reply_bytes = mock.outbound orelse return error.TestUnexpectedResult;
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, reply_bytes, .{});
+    defer parsed.deinit();
+    const err_obj = parsed.value.object.get("error").?.object;
+    try std.testing.expectEqual(@as(i64, -32603), err_obj.get("code").?.integer);
+    try std.testing.expectEqualStrings("API Error: 529 Overloaded", err_obj.get("message").?.string);
+    const failure = err_obj.get("data").?.object.get("_meta").?.object.get("inferise").?.object.get("failure").?.object;
+    try std.testing.expectEqualStrings("overloaded", failure.get("reason").?.string);
+    try std.testing.expectEqual(@as(i64, 529), failure.get("status").?.integer);
 }

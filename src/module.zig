@@ -35,6 +35,8 @@ const acp_mcp = @import("acp-mcp");
 // Connection (acp)
 
 pub const Connection = acp.Connection;
+pub const ErrorReply = acp.ErrorReply;
+pub const ErrorCodes = schema.@"error";
 pub const Dispatcher = acp.Dispatcher;
 pub const RequestHandler = acp.RequestHandler;
 pub const NotificationHandler = acp.NotificationHandler;
